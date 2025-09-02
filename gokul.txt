@@ -1,0 +1,475 @@
+"""
+Drug Safety Assistant: FastAPI backend + Streamlit frontend
+
+⚠️ Medical-Safety Notice
+This software is a developer demo for research/education. It is NOT medical advice.
+Always consult a licensed clinician and the official product label before prescribing
+or taking any medication. The authors and distributors assume no liability.
+
+Features
+- Extracts drugs from free text with spaCy (fallback to a light matcher).
+- Normalizes drug names via NIH RxNorm API and fetches interaction data via RxNav.
+- Looks up example (toy) age-aware dosage guidance and safe alternatives
+  from local demo tables (replace with your vetted datasets).
+- FastAPI backend for programmatic access.
+- Streamlit frontend for quick exploration.
+
+Run
+1) Install deps (Python 3.9+ recommended):
+   pip install fastapi uvicorn[standard] pydantic requests spacy pandas streamlit
+   python -m spacy download en_core_web_sm
+
+2a) Start API server (recommended separate terminal):
+   uvicorn drug_safety_app:api --host 0.0.0.0 --port 8000 --reload
+
+2b) Start Streamlit UI (another terminal):
+   streamlit run drug_safety_app.py -- --ui
+
+   (The "-- --ui" is optional; Streamlit will load the UI section automatically.)
+
+Environment
+- No API keys are required for RxNorm/RxNav.
+
+Replace/Extend Datasets
+- Swap out TOY_DOSAGE_TABLE and TOY_ALTERNATIVES with curated, versioned datasets
+  (e.g., vetted formularies, institutional guidelines). Add provenance fields.
+
+"""
+
+from __future__ import annotations
+import json
+import re
+import threading
+from dataclasses import dataclass
+from typing import List, Dict, Any, Optional, Tuple
+
+import requests
+from fastapi import FastAPI
+from pydantic import BaseModel, Field, validator
+
+# Optional libs for NLP/UI
+try:
+    import spacy
+    from spacy.matcher import PhraseMatcher
+except Exception:  # pragma: no cover
+    spacy = None
+    PhraseMatcher = None
+
+# -----------------------------
+# Demo datasets (toy examples!)
+# -----------------------------
+# NOTE: Replace these with authoritative, versioned sources.
+TOY_DOSAGE_TABLE = [
+    {
+        "drug": "amoxicillin",
+        "form": "oral",
+        "adult": "500 mg every 8 hours",
+        "peds": "25-45 mg/kg/day divided q12h",
+        "geriatrics": "Consider renal adjustment; monitor CrCl",
+        "notes": "Dose varies by indication; verify with label.",
+        "source": "Toy example. Replace with vetted source.",
+    },
+    {
+        "drug": "ibuprofen",
+        "form": "oral",
+        "adult": "200-400 mg q4-6h PRN (max 1200 mg OTC)",
+        "peds": "5-10 mg/kg/dose q6-8h (max per label)",
+        "geriatrics": "Use lowest effective dose; GI/renal risks",
+        "notes": "Contraindications apply; check label.",
+        "source": "Toy example. Replace with vetted source.",
+    },
+]
+
+TOY_ALTERNATIVES = [
+    {"drug": "amoxicillin", "class": "penicillin", "alternatives": ["cephalexin", "azithromycin"],
+     "rationale": "Alternative in selected penicillin scenarios; verify allergies and indication."},
+    {"drug": "ibuprofen", "class": "NSAID", "alternatives": ["acetaminophen"],
+     "rationale": "Analgesic/antipyretic alternative when NSAIDs not suitable."},
+]
+
+# -----------------------------
+# RxNorm / RxNav helpers
+# -----------------------------
+RXNORM_BASE = "https://rxnav.nlm.nih.gov/REST"
+
+@dataclass
+class RxNormConcept:
+    name: str
+    rxcui: Optional[str]
+    tty: Optional[str] = None
+
+
+def rxnorm_normalize(name: str) -> RxNormConcept:
+    """Resolve a drug name to an RxCUI using RxNorm approximate term API.
+    Returns RxNormConcept with rxcui or None if not found.
+    """
+    try:
+        r = requests.get(
+            f"{RXNORM_BASE}/approximateTerm.json",
+            params={"term": name, "maxEntries": 1},
+            timeout=10,
+        )
+        r.raise_for_status()
+        data = r.json()
+        cand = (
+            data.get("approximateGroup", {})
+            .get("candidate", [{}])[0]
+        )
+        rxcui = cand.get("rxcui")
+        # fetch TTY/name if possible
+        tty = None
+        nm = name
+        if rxcui:
+            r2 = requests.get(f"{RXNORM_BASE}/rxcui/{rxcui}/properties.json", timeout=10)
+            if r2.ok:
+                props = r2.json().get("properties", {})
+                tty = props.get("tty")
+                nm = props.get("name", nm)
+        return RxNormConcept(name=nm, rxcui=rxcui, tty=tty)
+    except Exception:
+        return RxNormConcept(name=name, rxcui=None)
+
+
+def rxnav_interactions(rxcuis: List[str]) -> Dict[str, Any]:
+    """Fetch interaction data for the given list of RxCUIs via RxNav.
+    Docs: https://rxnav.nlm.nih.gov/InteractionAPIs.html
+    """
+    if not rxcuis:
+        return {"fullInteractionTypeGroup": []}
+    try:
+        # RxNav accepts plus-separated list
+        joined = "+".join(sorted(set(rxcuis)))
+        r = requests.get(
+            f"{RXNORM_BASE}/interaction/list.json",
+            params={"rxcuis": joined},
+            timeout=20,
+        )
+        if r.status_code == 400:
+            # Fallback: pairwise if list endpoint rejects input
+            out = {"fullInteractionTypeGroup": []}
+            uniq = list(sorted(set(rxcuis)))
+            for i in range(len(uniq)):
+                for j in range(i + 1, len(uniq)):
+                    rr = requests.get(
+                        f"{RXNORM_BASE}/interaction/list.json",
+                        params={"rxcuis": f"{uniq[i]}+{uniq[j]}"},
+                        timeout=20,
+                    )
+                    if rr.ok:
+                        part = rr.json()
+                        if part:
+                            out["fullInteractionTypeGroup"].extend(
+                                part.get("fullInteractionTypeGroup", [])
+                            )
+            return out
+        r.raise_for_status()
+        return r.json() or {"fullInteractionTypeGroup": []}
+    except Exception:
+        return {"fullInteractionTypeGroup": []}
+
+# -----------------------------
+# NLP: extract drug names from free text
+# -----------------------------
+class NLPExtractor:
+    def __init__(self):
+        self.nlp = None
+        self.matcher = None
+        # Build phrase list from toy table as fallback
+        lexicon = sorted({row["drug"] for row in TOY_DOSAGE_TABLE})
+        self.lexicon = lexicon
+        if spacy is not None:
+            try:
+                self.nlp = spacy.load("en_core_web_sm")
+                self.matcher = PhraseMatcher(self.nlp.vocab, attr="LOWER")
+                patterns = [self.nlp.make_doc(drug) for drug in lexicon]
+                self.matcher.add("DRUGS", patterns)
+            except Exception:
+                self.nlp = None
+                self.matcher = None
+
+    def extract(self, text: str) -> List[str]:
+        text = text or ""
+        out: List[str] = []
+        if self.nlp and self.matcher:
+            doc = self.nlp(text)
+            out.extend([doc[start:end].text for _, start, end in self.matcher(doc)])
+        # very light fallback: regex match against lexicon and capitalized tokens
+        if not out:
+            low = text.lower()
+            for drug in self.lexicon:
+                if re.search(rf"\b{re.escape(drug)}\b", low):
+                    out.append(drug)
+            # naive heuristic: capitalized words (likely brand names) — filter noise
+            caps = re.findall(r"\b([A-Z][a-z]{3,})\b", text)
+            out.extend([c for c in caps if c.lower() not in out])
+        return sorted(list(dict.fromkeys([d.strip() for d in out if d.strip()])))
+
+
+nlp_extractor = NLPExtractor()
+
+# -----------------------------
+# Toy clinical logic
+# -----------------------------
+
+def find_dosage(drug: str, age: int) -> Dict[str, Any]:
+    row = next((r for r in TOY_DOSAGE_TABLE if r["drug"].lower() == drug.lower()), None)
+    if not row:
+        return {"drug": drug, "guidance": None, "notes": None, "source": None}
+    if age < 18:
+        guidance = row["peds"]
+        population = "pediatric"
+    elif age >= 65:
+        guidance = row["geriatrics"]
+        population = "geriatric"
+    else:
+        guidance = row["adult"]
+        population = "adult"
+    return {
+        "drug": row["drug"],
+        "population": population,
+        "guidance": guidance,
+        "notes": row["notes"],
+        "source": row["source"],
+    }
+
+
+def find_alternatives(drug: str) -> Dict[str, Any]:
+    row = next((r for r in TOY_ALTERNATIVES if r["drug"].lower() == drug.lower()), None)
+    if not row:
+        return {"drug": drug, "alternatives": [], "rationale": None}
+    return {"drug": row["drug"], "alternatives": row["alternatives"], "rationale": row["rationale"]}
+
+# -----------------------------
+# FastAPI models & app
+# -----------------------------
+class ExtractRequest(BaseModel):
+    text: str = Field(..., description="Free text containing medication details")
+
+class ExtractResponse(BaseModel):
+    drugs: List[str]
+
+class NormalizeRequest(BaseModel):
+    drugs: List[str]
+
+class NormalizedDrug(BaseModel):
+    input: str
+    name: str
+    rxcui: Optional[str]
+    tty: Optional[str]
+
+class InteractionRequest(BaseModel):
+    rxcuis: List[str]
+
+class InteractionResponse(BaseModel):
+    interactions: Dict[str, Any]
+
+class DosageRequest(BaseModel):
+    drug: str
+    age: int
+
+class DosageResponse(BaseModel):
+    drug: str
+    population: Optional[str]
+    guidance: Optional[str]
+    notes: Optional[str]
+    source: Optional[str]
+
+class AlternativesRequest(BaseModel):
+    drug: str
+
+class AlternativesResponse(BaseModel):
+    drug: str
+    alternatives: List[str]
+    rationale: Optional[str]
+
+class AnalyzeRequest(BaseModel):
+    text: str
+    age: int
+    @validator("age")
+    def _age_ok(cls, v):
+        if v < 0 or v > 120:
+            raise ValueError("age must be between 0 and 120")
+        return v
+
+class AnalyzeResponse(BaseModel):
+    disclaimer: str
+    extracted_drugs: List[str]
+    normalized: List[NormalizedDrug]
+    interactions: Dict[str, Any]
+    dosage: List[DosageResponse]
+    alternatives: List[AlternativesResponse]
+    sources: List[str]
+
+api = FastAPI(title="Drug Safety Assistant API", version="0.1.0")
+
+@api.get("/")
+def root():
+    return {
+        "name": "Drug Safety Assistant API",
+        "version": "0.1.0",
+        "docs": "/docs",
+        "health": "ok",
+        "notice": "This system is for educational use only and is not medical advice.",
+    }
+
+@api.post("/extract", response_model=ExtractResponse)
+def extract_endpoint(req: ExtractRequest):
+    drugs = nlp_extractor.extract(req.text)
+    return {"drugs": drugs}
+
+@api.post("/normalize", response_model=List[NormalizedDrug])
+def normalize_endpoint(req: NormalizeRequest):
+    out = []
+    for d in req.drugs:
+        concept = rxnorm_normalize(d)
+        out.append({
+            "input": d,
+            "name": concept.name,
+            "rxcui": concept.rxcui,
+            "tty": concept.tty,
+        })
+    return out
+
+@api.post("/interactions", response_model=InteractionResponse)
+def interactions_endpoint(req: InteractionRequest):
+    data = rxnav_interactions(req.rxcuis)
+    return {"interactions": data}
+
+@api.post("/dosage", response_model=DosageResponse)
+def dosage_endpoint(req: DosageRequest):
+    return find_dosage(req.drug, req.age)
+
+@api.post("/alternatives", response_model=AlternativesResponse)
+def alternatives_endpoint(req: AlternativesRequest):
+    return find_alternatives(req.drug)
+
+@api.post("/analyze", response_model=AnalyzeResponse)
+def analyze_endpoint(req: AnalyzeRequest):
+    extracted = nlp_extractor.extract(req.text)
+    normalized = [rxnorm_normalize(d) for d in extracted]
+    rxcuis = [c.rxcui for c in normalized if c.rxcui]
+    interactions = rxnav_interactions(rxcuis)
+    dosage_list = [find_dosage(d, req.age) for d in extracted]
+    alt_list = [find_alternatives(d) for d in extracted]
+    disclaimer = (
+        "Educational demo. Not medical advice. Verify all recommendations with a licensed "
+        "clinician and the official label; consider patient-specific factors (renal/hepatic "
+        "function, pregnancy, indications, interactions)."
+    )
+    sources = [
+        "NIH RxNorm/RxNav Interaction API",
+        "Local curated dosing dataset (placeholder)",
+    ]
+    return AnalyzeResponse(
+        disclaimer=disclaimer,
+        extracted_drugs=extracted,
+        normalized=[NormalizedDrug(input=e.name, name=e.name, rxcui=e.rxcui, tty=e.tty) for e in normalized],
+        interactions=interactions,
+        dosage=[DosageResponse(**d) for d in dosage_list],
+        alternatives=[AlternativesResponse(**a) for a in alt_list],
+        sources=sources,
+    )
+
+# -----------------------------
+# Streamlit UI
+# -----------------------------
+# The UI can call the in-process functions directly (fast & simple) OR the HTTP API.
+# For clarity and offline usage, we call functions directly here. Switch to HTTP by
+# toggling USE_HTTP to True.
+
+USE_HTTP = False
+API_URL = "http://localhost:8000"
+
+
+def _http_post(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    r = requests.post(f"{API_URL}{path}", json=payload, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+
+def ui():  # pragma: no cover
+    import streamlit as st
+    st.set_page_config(page_title="Drug Safety Assistant (Demo)", layout="wide")
+
+    st.title("💊 Drug Safety Assistant — Demo")
+    st.caption(
+        "Educational prototype. Not medical advice. Always consult a clinician and the product label."
+    )
+
+    with st.sidebar:
+        st.header("Settings")
+        mode = st.radio("Backend mode", ["In-process", "HTTP API"], index=0)
+        global USE_HTTP
+        USE_HTTP = (mode == "HTTP API")
+        if USE_HTTP:
+            st.text_input("API URL", value=API_URL, key="api_url")
+            API_URL = st.session_state.get("api_url", API_URL)
+        st.divider()
+        st.write("Data sources")
+        st.code("RxNorm / RxNav (NIH) for normalization & interactions\nLocal toy tables for dosage/alternatives")
+
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        text = st.text_area(
+            "Enter medication context (e.g., \"65-year-old taking amoxicillin 500 mg and ibuprofen\")",
+            height=150,
+        )
+        age = st.number_input("Patient age", min_value=0, max_value=120, value=40, step=1)
+        run = st.button("Analyze")
+
+    with col2:
+        st.subheader("Quick extract")
+        if text:
+            extracted = nlp_extractor.extract(text)
+            st.write(
+                ", ".join(extracted) if extracted else "No drugs detected (demo lexicon is tiny)."
+            )
+
+    if run:
+        payload = {"text": text, "age": int(age)}
+        if USE_HTTP:
+            res = _http_post("/analyze", payload)
+        else:
+            # Call in-process to avoid needing a server
+            class _Tmp(BaseModel):
+                text: str
+                age: int
+            res = analyze_endpoint(_Tmp(**payload)).dict()
+
+        # Present results
+        st.success("Analysis complete. Review carefully.")
+        st.write(res.get("disclaimer"))
+
+        tabs = st.tabs(["Drugs", "Normalization", "Interactions", "Dosage", "Alternatives", "Raw JSON"]) 
+
+        with tabs[0]:
+            st.write(res.get("extracted_drugs", []))
+        with tabs[1]:
+            st.json(res.get("normalized", []))
+        with tabs[2]:
+            st.json(res.get("interactions", {}))
+        with tabs[3]:
+            st.json(res.get("dosage", []))
+        with tabs[4]:
+            st.json(res.get("alternatives", []))
+        with tabs[5]:
+            st.json(res)
+
+        st.caption("Sources: " + ", ".join(res.get("sources", [])))
+        st.warning(
+            "Limitations: Demo NLP & toy dosing tables; RxNav interactions may be incomplete; always verify with authoritative references.")
+
+# Streamlit entrypoint
+if __name__ == "__main__":  # pragma: no cover
+    # If launched with `streamlit run drug_safety_app.py`, Streamlit will execute top-level code
+    # and call ui() if we detect Streamlit runtime.
+    try:
+        import streamlit.web.bootstrap  # noqa: F401
+        # When run via `streamlit run`, we just call ui() directly
+        ui()
+    except Exception:
+        # Otherwise, start API server
+        import uvicorn
+        uvicorn.run(api, host="0.0.0.0", port=8000)
+
+# Expose FastAPI app as `api` so uvicorn can run: `uvicorn drug_safety_app:api`
